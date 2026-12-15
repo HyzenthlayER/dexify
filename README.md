@@ -30,8 +30,9 @@ dexify/
 │   ├── robots/             # Data-driven HandSpec loader
 │   └── sim/                # SimBackend protocol & IsaacLab / UniLab MJWarp adapters
 ├── scripts/
-│   ├── train.py            # Training entry point
-│   └── eval.py             # Evaluation & rollout recording entry point
+│   ├── convert_hf_dataset.py  # Convert HF sanbens/Dexify HDF5 release -> motion.pt
+│   ├── train.py               # Training entry point
+│   └── eval.py                # Evaluation & rollout recording entry point
 └── tests/                  # Standalone unit & end-to-end smoke tests
 ```
 
@@ -46,38 +47,55 @@ pip install --no-deps --no-build-isolation -e .
 
 > **Note:** Core CPU/PyTorch modules and all unit tests run without Isaac Lab or UniLab installed (`torch`, `numpy`, `pyyaml`, `mujoco`, `trimesh`, and `warp-lang` for on-the-fly SDF baking). Either Isaac Lab 3 or UniLab is required for GPU physics rollouts in `scripts/train.py` and `scripts/eval.py`.
 
-## Data & Asset Directory Layout
+## Data Preparation (Hugging Face `sanbens/Dexify`)
 
-Download the dataset from [Hugging Face (`sanbens/Dexify`)](https://huggingface.co/datasets/sanbens/Dexify) and set `DEXIFY_DATA_DIR=/path/to/data` (defaults to `./data`). Expected structure:
+The public Hugging Face release ([`sanbens/Dexify`](https://huggingface.co/datasets/sanbens/Dexify)) distributes **11,575 XHAND trajectories (13.26 h)** across the 7 redistributable source datasets (`DexCanvas`, `EgoHOR`, `HOI4D`, `HOT3D`, `HRDexDB`, `OakInk2`, `TACO`) in HDF5 format, together with aligned human references (`<hand>/reference/<Dataset>.h5`), object models (`objects/<Dataset>.tar.gz`), and robot MJCF assets (`xhand/robot/xhand/`).
+
+> **Note:** The HF release covers only the redistributable subsets (excluding non-redistributable datasets such as GRAB and EgoStandard used in the full paper).
+
+Convert a local download of `sanbens/Dexify` into the `DEXIFY_DATA_DIR` layout expected by `MotionDataset` (`h5py` required):
+
+```bash
+# 1. Download the HF dataset (or only specific subsets)
+huggingface-cli download sanbens/Dexify --repo-type dataset --local-dir /path/to/sanbens-Dexify
+
+# 2. Convert to Dexify motion.pt + unpacked robot/object assets
+python scripts/convert_hf_dataset.py \
+    --hf-dir /path/to/sanbens-Dexify \
+    --out-dir ./data \
+    --hand xhand
+# Optional: convert a single subset for a quick run, e.g. --datasets TACO --max-clips 100
+```
+
+This creates the following `$DEXIFY_DATA_DIR` layout (defaults to `./data`):
 
 ```text
 $DEXIFY_DATA_DIR/
-├── xhand_single/           # xhand_{right,left}[_env].xml & xhand_env_usd/
-├── sharpa_single/          # sharpa_{right,left}[_env].xml & sharpa_env_usd/
-├── inspire_single/         # inspire_{right,left}[_env].xml & inspire_env_usd/
-├── manifests/
-│   ├── xhand_train.json    # Multi-source training manifest (or direct motion.pt)
-│   └── sharpa_train.json
-└── <dataset_name>/
-    ├── <hand>/motion.pt    # Retargeted hand-object reference trajectories
-    └── object_union/
-        └── <object_id>/
-            ├── visual.obj          # Surface mesh (used for FPS keypoints & SDF baking)
-            └── mjcf/
-                ├── object.xml      # Rigid-body inertial & collision XML
-                └── meshes/         # Convex decomposition parts
+├── xhand_single/           # xhand_{right,left}[_env].xml & meshes/ (plus xhand_env_usd/ for IsaacLab)
+├── hf_xhand/
+│   └── motion.pt           # Converted trajectories + aligned human references (bimanual & single-hand)
+└── objects/
+    └── <Dataset>/<object_id>/
+        ├── visual.obj              # Surface mesh (used for FPS keypoints & SDF baking)
+        └── mjcf/
+            ├── object.xml          # Rigid-body inertial & collision XML
+            └── meshes/             # Convex decomposition parts
 ```
 
-Object signed-distance grids (`.sdf_cache/` / `.sdf_pack/`) and FPS surface keypoints (`.kp_cache/`) are computed and cached automatically on first load.
+- **UniLab backend (`--backend unilab`)** runs directly on the pure-MJCF robot and object assets produced by `convert_hf_dataset.py` with no USD conversion needed.
+- **Isaac Lab backend (`--backend isaaclab`)** additionally expects USD hand assets under `$DEXIFY_DATA_DIR/<hand>_single/<hand>_env_usd/` (convertible from `<hand>_{right,left}_env.xml` via Isaac Lab's MJCF converter) and supports `data.use_obj_assets=false` for standalone `motion.pt` runs.
+- Object signed-distance grids (`.sdf_cache/` / `.sdf_pack/`) and FPS surface keypoints (`.kp_cache/`) are computed and cached automatically on first load.
 
 ## Training
 
 ```bash
-export DEXIFY_DATA_DIR=/path/to/data
+export DEXIFY_DATA_DIR=./data
 
-# Train Dexify v1 on XHAND with IsaacLab or UniLab (same code & config, switch via --backend)
-python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --backend isaaclab
-python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --backend unilab
+# Train on converted HF dataset with UniLab (pure MJCF) or IsaacLab
+python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --backend unilab \
+    --override data.manifest=data/hf_xhand/motion.pt
+python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --backend isaaclab \
+    --override data.manifest=data/hf_xhand/motion.pt data.use_obj_assets=false
 
 # Train on Sharpa Wave or Inspire
 python scripts/train.py --config configs/train/dexify_v1_sharpa.yaml

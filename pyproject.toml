@@ -19,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 sdf = ["warp-lang>=1.5"]
+hf = ["h5py>=3.10"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
 
 [tool.setuptools.packages.find]
