@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.cache/
+/logs/
+/data/
+*.pt
+*.npz
+*.mp4
+*.log
+.DS_Store

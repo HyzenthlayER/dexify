@@ -1,0 +1,65 @@
+name: xhand
+asset_subdir: xhand_single
+palm_body: 5
+palm_site_right: right_palm
+tip_sites_right:
+  - track_hand_right_thumb_tip
+  - track_hand_right_index_tip
+  - track_hand_right_middle_tip
+  - track_hand_right_ring_tip
+  - track_hand_right_pinky_tip
+
+joint_names_right:
+  - R_forearm_pos_x_joint
+  - R_forearm_pos_y_joint
+  - R_forearm_pos_z_joint
+  - R_forearm_rot_z_joint
+  - R_forearm_rot_x_joint
+  - R_forearm_rot_y_joint
+  - right_hand_thumb_bend_joint
+  - right_hand_thumb_rota_joint1
+  - right_hand_thumb_rota_joint2
+  - right_hand_index_bend_joint
+  - right_hand_index_joint1
+  - right_hand_index_joint2
+  - right_hand_mid_joint1
+  - right_hand_mid_joint2
+  - right_hand_ring_joint1
+  - right_hand_ring_joint2
+  - right_hand_pinky_joint1
+  - right_hand_pinky_joint2
+
+tracked_bodies_right:
+  - right_hand_thumb_bend_link
+  - right_hand_thumb_rota_link1
+  - right_hand_thumb_rota_link2
+  - right_hand_index_bend_link
+  - right_hand_index_rota_link1
+  - right_hand_index_rota_link2
+  - right_hand_mid_link1
+  - right_hand_mid_link2
+  - right_hand_ring_link1
+  - right_hand_ring_link2
+  - right_hand_pinky_link1
+  - right_hand_pinky_link2
+
+finger_joints:
+  - [6, 7, 8]
+  - [9, 10, 11]
+  - [12, 13]
+  - [14, 15]
+  - [16, 17]
+
+distal_bodies: [8, 11, 13, 15, 17]
+mirror_q_flip: [1, 3, 4]
+horiz_slides: [1, 2]
+mimic: {}
+
+finger_effort_real: [1.1, 1.1, 0.4, 0.4, 1.1, 0.4, 1.1, 0.4, 1.1, 0.4, 1.1, 0.4]
+default_finger_pos: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]
+residual_scale_wrist: [0.1, 0.1, 0.1, 1.0, 1.0, 1.0]
+lpf_cutoff_wrist_hz: [5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+
+robot_levels:
+  l1: [hand_thumb_bend_link, hand_index_bend_link, hand_mid_link1, hand_ring_link1, hand_pinky_link1]
+  l2: [hand_thumb_rota_link2, hand_index_rota_link2, hand_mid_link2, hand_ring_link2, hand_pinky_link2]

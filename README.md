@@ -6,6 +6,119 @@ Dexify converts human hand–object interactions into physically feasible robot-
 
 ![Dexify retargets recorded human hand–object interactions to robot hands.](static/web/paper-teaser.png)
 
+## Overview
+
+- **Differentiable Contact World Model & Dyna-BPTT (`dexify/algo/dyna_bptt.py`, `dexify/models/`)**: learns a contact-aware rigid-body + hand dynamics model over compact object SDF features and trains a PointNet-conditioned policy via imagined backpropagation through time (BPTT) with real + imagined GAE critic targets.
+- **Data-Driven Multi-Hand Support (`configs/hands/`)**: supports **XHAND** (18 DoF), **Sharpa Wave** (28 DoF), and **Inspire** (18 DoF with mimic coupling) under a single unified codebase via `HandSpec` YAML files, including virtual left-hand mirroring for shared bimanual policies.
+- **Self-Contained Checkpoints & Typed Configs (`dexify/config.py`)**: every run is configured via strongly-typed YAML dataclasses and saved verbatim inside each checkpoint so evaluation reproduces training settings without manual flags.
+- **Pluggable Dual Simulation Backends (`dexify/sim/`)**: core training, MDP, models, and evaluation have zero simulator imports and communicate through the `SimBackend` protocol. Ships with both **Isaac Lab 3 + Newton / MuJoCo-Warp** (`--backend isaaclab`) and **UniLab + MuJoCo-Warp** (`--backend unilab`, pure MJCF with no IsaacLab/USD dependency), plus custom backends via `REGISTRY["sim"]`.
+
+## Repository Layout
+
+```text
+dexify/
+├── configs/
+│   ├── hands/              # HandSpec YAMLs (xhand, sharpa, inspire)
+│   └── train/              # Paper training recipes (dexify_v1_*.yaml)
+├── dexify/
+│   ├── algo/               # Dyna-BPTT trainer, EMA, checkpoint I/O
+│   ├── core/               # Kinematics, rotations, replay buffer, SimState, NN ops
+│   ├── data/               # Manifest & MotionDataset loader, lazy SDF cache, EnvSampler
+│   ├── eval/               # Closed-loop evaluator (SR_MT, SR@1.0 obj, SPIDER)
+│   ├── mdp/                # Unified 1-/2-hand observations, features, actions, rewards
+│   ├── models/             # ContactWorldModel, PointNetPolicy, PrivilegedCritic
+│   ├── robots/             # Data-driven HandSpec loader
+│   └── sim/                # SimBackend protocol & IsaacLab / UniLab MJWarp adapters
+├── scripts/
+│   ├── train.py            # Training entry point
+│   └── eval.py             # Evaluation & rollout recording entry point
+└── tests/                  # Standalone unit & end-to-end smoke tests
+```
+
+## Installation
+
+1. **Install a supported GPU simulation backend**: either **Isaac Lab 3 (with Newton / MuJoCo-Warp)** per the [Isaac Lab documentation](https://isaac-sim.github.io/IsaacLab/) or **UniLab (`unisim` + MuJoCo-Warp)** for pure-MJCF simulation without USD/IsaacLab.
+2. **Install `dexify`** in editable mode inside your environment:
+
+```bash
+pip install --no-deps --no-build-isolation -e .
+```
+
+> **Note:** Core CPU/PyTorch modules and all unit tests run without Isaac Lab or UniLab installed (`torch`, `numpy`, `pyyaml`, `mujoco`, `trimesh`, and `warp-lang` for on-the-fly SDF baking). Either Isaac Lab 3 or UniLab is required for GPU physics rollouts in `scripts/train.py` and `scripts/eval.py`.
+
+## Data & Asset Directory Layout
+
+Download the dataset from [Hugging Face (`sanbens/Dexify`)](https://huggingface.co/datasets/sanbens/Dexify) and set `DEXIFY_DATA_DIR=/path/to/data` (defaults to `./data`). Expected structure:
+
+```text
+$DEXIFY_DATA_DIR/
+├── xhand_single/           # xhand_{right,left}[_env].xml & xhand_env_usd/
+├── sharpa_single/          # sharpa_{right,left}[_env].xml & sharpa_env_usd/
+├── inspire_single/         # inspire_{right,left}[_env].xml & inspire_env_usd/
+├── manifests/
+│   ├── xhand_train.json    # Multi-source training manifest (or direct motion.pt)
+│   └── sharpa_train.json
+└── <dataset_name>/
+    ├── <hand>/motion.pt    # Retargeted hand-object reference trajectories
+    └── object_union/
+        └── <object_id>/
+            ├── visual.obj          # Surface mesh (used for FPS keypoints & SDF baking)
+            └── mjcf/
+                ├── object.xml      # Rigid-body inertial & collision XML
+                └── meshes/         # Convex decomposition parts
+```
+
+Object signed-distance grids (`.sdf_cache/` / `.sdf_pack/`) and FPS surface keypoints (`.kp_cache/`) are computed and cached automatically on first load.
+
+## Training
+
+```bash
+export DEXIFY_DATA_DIR=/path/to/data
+
+# Train Dexify v1 on XHAND with IsaacLab or UniLab (same code & config, switch via --backend)
+python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --backend isaaclab
+python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --backend unilab
+
+# Train on Sharpa Wave or Inspire
+python scripts/train.py --config configs/train/dexify_v1_sharpa.yaml
+python scripts/train.py --config configs/train/dexify_v1_inspire.yaml
+
+# Override any config field from the command line
+python scripts/train.py --config configs/train/dexify_v1_xhand.yaml \
+    --override data.manifest=/path/to/motion.pt sim.num_envs=2048 algo.lr=1e-4
+
+# Resume from the latest checkpoint in log_dir
+python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --resume auto
+
+# Warm-start finetuning from an existing checkpoint (fresh iteration=0 & optimizers)
+python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --init_ckpt /path/to/ckpt.pt
+```
+
+## Evaluation
+
+Checkpoints store their full `TrainConfig`, so evaluation automatically restores hand specs, observation normalization, and physics settings:
+
+```bash
+python scripts/eval.py \
+    --ckpt logs/dexify_v1_xhand/ckpt_040000.pt \
+    --motion /path/to/eval_manifest.json \
+    --backend isaaclab  # or --backend unilab
+
+# Record closed-loop trajectories to .npz
+python scripts/eval.py \
+    --ckpt logs/dexify_v1_xhand/ckpt_040000.pt \
+    --motion /path/to/eval_manifest.json \
+    --record rollout.npz
+```
+
+## Verification & Unit Tests
+
+All unit and end-to-end trainer/evaluator smoke tests are completely self-contained (synthetic MJCF hand, object mesh, and trajectories) and require no external dataset:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## Citation
 
 If you use Dexify in your research, please cite our paper:
@@ -33,4 +146,4 @@ Dexify builds on the following projects. We thank their authors for sharing thei
 
 ## License
 
-Dexify's original code is licensed under the [MIT License](https://opensource.org/license/mit). Third-party code remains subject to its original license terms.
+Dexify's original code is licensed under the [MIT License](LICENSE). Third-party code remains subject to its original license terms.

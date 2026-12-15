@@ -1,0 +1,71 @@
+name: inspire
+asset_subdir: inspire_single
+palm_body: 5
+palm_site_right: right_palm
+tip_sites_right:
+  - track_hand_right_thumb_tip
+  - track_hand_right_index_tip
+  - track_hand_right_middle_tip
+  - track_hand_right_ring_tip
+  - track_hand_right_pinky_tip
+
+joint_names_right:
+  - R_forearm_pos_x_joint
+  - R_forearm_pos_y_joint
+  - R_forearm_pos_z_joint
+  - R_forearm_rot_z_joint
+  - R_forearm_rot_x_joint
+  - R_forearm_rot_y_joint
+  - right_thumb_proximal_yaw_joint
+  - right_thumb_proximal_pitch_joint
+  - right_thumb_intermediate_joint
+  - right_thumb_distal_joint
+  - right_index_proximal_joint
+  - right_index_intermediate_joint
+  - right_middle_proximal_joint
+  - right_middle_intermediate_joint
+  - right_ring_proximal_joint
+  - right_ring_intermediate_joint
+  - right_pinky_proximal_joint
+  - right_pinky_intermediate_joint
+
+tracked_bodies_right:
+  - right_thumb_proximal_base
+  - right_thumb_proximal
+  - right_thumb_intermediate
+  - right_thumb_distal
+  - right_index_proximal
+  - right_index_intermediate
+  - right_middle_proximal
+  - right_middle_intermediate
+  - right_ring_proximal
+  - right_ring_intermediate
+  - right_pinky_proximal
+  - right_pinky_intermediate
+
+finger_joints:
+  - [6, 7, 8, 9]
+  - [10, 11]
+  - [12, 13]
+  - [14, 15]
+  - [16, 17]
+
+distal_bodies: [9, 11, 13, 15, 17]
+mirror_q_flip: [1, 3, 4]
+horiz_slides: [0, 1]
+mimic:
+  8: [7, 1.6]
+  9: [7, 2.4]
+  11: [10, 1.0]
+  13: [12, 1.0]
+  15: [14, 1.0]
+  17: [16, 1.0]
+
+finger_effort_real: [1.38, 2.91, 2.91, 2.91, 1.09, 1.09, 1.16, 1.16, 1.09, 1.09, 0.96, 0.96]
+default_finger_pos: [0.2, 0.2, 0.32, 0.48, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]
+residual_scale_wrist: [0.1, 0.1, 0.1, 1.0, 1.0, 1.0]
+lpf_cutoff_wrist_hz: [5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+
+robot_levels:
+  l1: [thumb_proximal, index_proximal, middle_proximal, ring_proximal, pinky_proximal]
+  l2: [thumb_distal, index_intermediate, middle_intermediate, ring_intermediate, pinky_intermediate]
