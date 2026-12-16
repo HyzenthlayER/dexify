@@ -113,11 +113,16 @@ def disk_features(S, f, motion, kin: HandKinematics, kc: dict | None = None) -> 
     return torch.stack((act, oz, orad, wz, wrad), -1).flatten(-2)
 
 
+def disk_radius_bucket(r: torch.Tensor, radii: torch.Tensor) -> torch.Tensor:
+    """Map disk radii ``r`` to the smallest supported bucket radius >= ``r`` (within 1e-6 m tolerance)."""
+    return (radii < r.unsqueeze(-1) - 1e-6).sum(-1).clamp(max=radii.numel() - 1)
+
+
 def scene_sdf(pts: torch.Tensor, disks: torch.Tensor) -> torch.Tensor:
     """Signed distance (m) and world outward unit gradient of points (..., K, 3) to support disks."""
     radii = const(SCENE_DISK_RADII, pts)
     r = disks[..., 3]
-    rb = radii[(radii < r.unsqueeze(-1) - 1e-6).sum(-1).clamp(max=len(SCENE_DISK_RADII) - 1)]
+    rb = radii[disk_radius_bucket(r, radii)]
     c = disks[..., :3] - const((0.0, 0.0, SCENE_DISK_HEIGHT / 2), pts)
     d = pts.unsqueeze(-2) - c.unsqueeze(-3)
     rho = (d[..., 0] ** 2 + d[..., 1] ** 2 + 1e-12).sqrt()

@@ -327,11 +327,17 @@ class SingleHandViewMDP:
             }
         return r
 
-    def termination(self, S, f, episode_step: torch.Tensor | None = None) -> torch.Tensor:
-        q, qd, obj_p, _, obj_v, obj_w = S
-        _, _, wrist_v, wrist_w = self.kin.wrist_pose_vel(q, qd)
+    def obj_termination(self, S, f) -> torch.Tensor:
+        _, _, obj_p, _, obj_v, obj_w = S
         c = self.rcfg
         obj_drop = obj_p[..., 2] < self.motion.obj_p[f][..., 2] - c.obj_drop_margin
+        obj_vel = (obj_v.norm(dim=-1) > c.max_lin_vel) | (obj_w.norm(dim=-1) > c.max_ang_vel)
+        return obj_drop | obj_vel
+
+    def hand_termination(self, S, f, episode_step: torch.Tensor | None = None) -> torch.Tensor:
+        q, qd = S[0], S[1]
+        _, _, wrist_v, wrist_w = self.kin.wrist_pose_vel(q, qd)
+        c = self.rcfg
         _, _, _, tip_p = self.kin.forward(q)
         tip_div = ((tip_p - self.motion.mano_tip_p[f]).norm(dim=-1) > c.tip_diverge_thresh).any(dim=-1)
         if episode_step is not None:
@@ -339,23 +345,31 @@ class SingleHandViewMDP:
         vel_div = (
             (wrist_v.norm(dim=-1) > c.max_lin_vel)
             | (wrist_w.norm(dim=-1) > c.max_ang_vel)
-            | (obj_v.norm(dim=-1) > c.max_lin_vel)
-            | (obj_w.norm(dim=-1) > c.max_ang_vel)
             | (qd.abs() > c.max_joint_vel).any(dim=-1)
         )
-        return obj_drop | tip_div | vel_div
+        return tip_div | vel_div
 
-    def soft_termination(self, S, f, temp: float = 0.02, pcd_on: torch.Tensor | None = None, kc: dict | None = None):
-        q, _, obj_p, obj_R, _, _ = S
+    def termination(self, S, f, episode_step: torch.Tensor | None = None) -> torch.Tensor:
+        return self.obj_termination(S, f) | self.hand_termination(S, f, episode_step)
+
+    def obj_soft_termination(self, S, f, temp: float = 0.02, pcd_on: torch.Tensor | None = None) -> torch.Tensor:
+        _, _, obj_p, obj_R, _, _ = S
         c = self.rcfg
         p_drop = torch.sigmoid((self.motion.obj_p[f][..., 2] - obj_p[..., 2] - c.obj_drop_margin) / temp)
-        tip_p = kc["tips"] if kc is not None else self.kin.forward(q)[3]
-        tip_err = torch.norm(tip_p - self.motion.mano_tip_p[f], dim=-1).max(dim=-1)[0]
-        p_tip = torch.sigmoid((tip_err - c.tip_diverge_thresh) / temp)
         p_pcd = torch.sigmoid((c.pcd_early_reset - self.obj_pcd_match(obj_p, obj_R, f, topk=0, squared=False)) / c.soft_pcd_temp)
         if pcd_on is not None:
             p_pcd = p_pcd * pcd_on.float()
-        return 1.0 - (1.0 - p_drop) * (1.0 - p_tip) * (1.0 - p_pcd)
+        return 1.0 - (1.0 - p_drop) * (1.0 - p_pcd)
+
+    def hand_soft_termination(self, S, f, temp: float = 0.02, kc: dict | None = None) -> torch.Tensor:
+        q = S[0]
+        c = self.rcfg
+        tip_p = kc["tips"] if kc is not None else self.kin.forward(q)[3]
+        tip_err = torch.norm(tip_p - self.motion.mano_tip_p[f], dim=-1).max(dim=-1)[0]
+        return torch.sigmoid((tip_err - c.tip_diverge_thresh) / temp)
+
+    def soft_termination(self, S, f, temp: float = 0.02, pcd_on: torch.Tensor | None = None, kc: dict | None = None):
+        return 1.0 - (1.0 - self.obj_soft_termination(S, f, temp, pcd_on)) * (1.0 - self.hand_soft_termination(S, f, temp, kc))
 
     def critic_features(self, S, f, xi_n, kc: dict | None = None, sg: torch.Tensor | None = None, scene_mode: str = "disk"):
         kc = kc if kc is not None else self.kin_cache(S)
@@ -567,15 +581,38 @@ class DexMDP:
         return torch.cat(parts, -1)
 
     def critic_features(self, S, f, xi_n, kc=None, sg=None) -> torch.Tensor:
-        out = []
-        for h, m in enumerate(self.hands):
-            kc_h = None if kc is None else kc["hands"][h]
-            sg_h = None if sg is None else sg[h]
-            x = m.critic_features(self._S_h(S, h), f, xi_n, kc_h, sg_h, scene_mode=self.critic_scene)
-            if h > 0 and self.critic_trim:
-                o = x.shape[-1] - SHAPE2_DIM
-                x = torch.cat((x[..., :o], x[..., o + 2 * PCD_POINTS * 3 :]), -1)
-            out.append(self._mask_critic(x, f, h))
+        raw = [
+            m.critic_features(
+                self._S_h(S, h),
+                f,
+                xi_n,
+                None if kc is None else kc["hands"][h],
+                None if sg is None else sg[h],
+                scene_mode=self.critic_scene,
+            )
+            for h, m in enumerate(self.hands)
+        ]
+        if self.critic_trim and self.H > 1:
+            pcd_dim = 2 * PCD_POINTS * 3
+            o = raw[0].shape[-1] - SHAPE2_DIM
+            # Keep one shared object point block expressed in the primary active hand's frame.
+            shared_pcd = raw[0][..., o : o + pcd_dim]
+            if self.active is not None:
+                act = self.active[f]
+                chosen = act[..., 0:1]
+                for h in range(1, self.H):
+                    take = ~chosen & act[..., h : h + 1]
+                    shared_pcd = torch.where(take, raw[h][..., o : o + pcd_dim], shared_pcd)
+                    chosen = chosen | act[..., h : h + 1]
+            out = []
+            for h, x in enumerate(raw):
+                xm = self._mask_critic(x, f, h)
+                if h == 0:
+                    out.append(torch.cat((xm[..., :o], shared_pcd, xm[..., o + pcd_dim :]), -1))
+                else:
+                    out.append(torch.cat((xm[..., :o], xm[..., o + pcd_dim :]), -1))
+        else:
+            out = [self._mask_critic(x, f, h) for h, x in enumerate(raw)]
         if self.hand_flag:
             out.append(self._hand_flags(f))
         return torch.cat(out, -1)
@@ -652,19 +689,15 @@ class DexMDP:
         return self.hands[0].obj_pcd_match(obj_p, obj_R, f, topk=topk, squared=squared)
 
     def termination(self, S, f, episode_step=None) -> torch.Tensor:
-        out = self.hands[0].termination(self._S_h(S, 0), f, episode_step)
-        for h in range(1, self.H):
-            t = self.hands[h].termination(self._S_h(S, h), f, episode_step)
+        out = self.hands[0].obj_termination(self._S_h(S, 0), f)
+        for h, m in enumerate(self.hands):
+            t = m.hand_termination(self._S_h(S, h), f, episode_step)
             out = out | (t if self.active is None else (t & self.active[f][..., h]))
         return out
 
     def soft_termination(self, S, f, temp: float = 0.02, pcd_on=None, kc=None) -> torch.Tensor:
-        p = self.hands[0].soft_termination(self._S_h(S, 0), f, temp, pcd_on, None if kc is None else kc["hands"][0])
-        keep = 1.0 - p
-        for h in range(1, self.H):
-            m = self.hands[h]
-            kc_h = None if kc is None else kc["hands"][h]
-            tip_p = kc_h["tips"] if kc_h is not None else m.kin.forward(self._S_h(S, h)[0])[3]
-            p_h = torch.sigmoid(((tip_p - m.motion.mano_tip_p[f]).norm(dim=-1).max(dim=-1)[0] - self.rcfg.tip_diverge_thresh) / temp)
+        keep = 1.0 - self.hands[0].obj_soft_termination(self._S_h(S, 0), f, temp, pcd_on)
+        for h, m in enumerate(self.hands):
+            p_h = m.hand_soft_termination(self._S_h(S, h), f, temp, None if kc is None else kc["hands"][h])
             keep = keep * (1.0 - (p_h if self.active is None else p_h * self.active[f][..., h]))
         return 1.0 - keep

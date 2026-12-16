@@ -50,7 +50,7 @@ pip install "unilab[mjwarp,mujoco]==1.7.0"
 pip install --no-deps --no-build-isolation -e .
 ```
 
-> **Note:** Core CPU/PyTorch modules and all unit tests run without Isaac Lab or UniLab installed (`torch`, `numpy`, `pyyaml`, `mujoco`, `trimesh`, `scipy`, and `warp-lang` for on-the-fly SDF baking). Either Isaac Lab 3 or UniLab is required for GPU physics rollouts in `scripts/train.py` and `scripts/eval.py`.
+> **Note:** Core CPU/PyTorch modules and all unit tests run without Isaac Lab or UniLab installed (`torch`, `numpy`, `pyyaml`, `mujoco`, `trimesh`, `scipy`, plus `warp-lang` and `fast-simplification` for on-the-fly SDF baking). Either Isaac Lab 3 or UniLab is required for GPU physics rollouts in `scripts/train.py` and `scripts/eval.py`.
 
 ## Data Preparation (Hugging Face `sanbens/Dexify`)
 

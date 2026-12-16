@@ -10,6 +10,7 @@ data:
   bi_alloc: sqrt
   min_envs_per_object: 16
   src_share:
+    # Optional pool scope: prefix with "bi:" or "single:" when a source spans both hand types.
     rk: 0.5   # EgoHOR: 50% of bimanual envs (paper tab:hparams_task)
     ZY: 0.12  # HOI4D: 12% of single-hand envs (paper tab:hparams_task)
   sdf_margin: 0.1

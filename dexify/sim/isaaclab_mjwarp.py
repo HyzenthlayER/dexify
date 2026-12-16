@@ -24,6 +24,7 @@ from ..core.rotations import mat_to_quat, quat_to_mat
 from ..data.inertial import object_inertial
 from ..data.manifest import ensure_assets
 from ..data.motion import MotionDataset
+from ..mdp.features import disk_radius_bucket
 from ..mdp.obs import DexMDP
 from ..registry import REGISTRY
 from ..robots.spec import HandSpec
@@ -804,7 +805,7 @@ class MJWarpBackend(BaseTrackingBackend):
     def _write_disks(self, env_ids: torch.Tensor, disks: torch.Tensor) -> None:
         radii = torch.tensor(self._disk_radii, device=self.device)
         r = disks[..., 3]
-        bucket = (radii < r.unsqueeze(-1) - 1e-6).sum(-1).clamp(max=len(self._disk_radii) - 1)
+        bucket = disk_radius_bucket(r, radii)
         centre = disks[..., :3] - torch.tensor([0.0, 0.0, DISK_HEIGHT / 2], device=self.device)
         quat = torch.tensor([0.0, 0.0, 0.0, 1.0], device=self.device).expand(len(env_ids), 4)
         origins = self.scene.env_origins[env_ids]

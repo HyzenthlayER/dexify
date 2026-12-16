@@ -55,27 +55,36 @@ class RunningNorm(nn.Module):
         if w is None:
             m, v = x.mean(0), x.var(0, unbiased=False)
             nd = torch.full_like(m, float(n))
+            n_eff: float | torch.Tensor = float(n)
         else:
             w = w.reshape(-1, w.shape[-1]).float()
+            if w.shape[-1] == 1:
+                w = w.expand_as(x)
+            xs = torch.where(w > 0, x, torch.zeros_like(x))
             nd = w.sum(0)
-            m = (w * x).sum(0) / nd.clamp_min(1.0)
-            v = (w * (x - m) ** 2).sum(0) / nd.clamp_min(1.0)
+            denom = nd.clamp_min(1.0)
+            m = (w * xs).sum(0) / denom
+            v = (w * (xs - m) ** 2).sum(0) / denom
+            n_eff = nd.mean()
         if self.ddp_sync and torch.distributed.is_initialized():
             d = m.shape[0]
-            st = torch.cat((nd, nd * m, nd * (v + m * m), m.new_tensor([float(n)])))
+            n_t = n_eff.reshape(1) if torch.is_tensor(n_eff) else m.new_tensor([n_eff])
+            st = torch.cat((nd, nd * m, nd * (v + m * m), n_t))
             torch.distributed.all_reduce(st)
             nd = st[:d]
-            m = st[d : 2 * d] / nd.clamp_min(1.0)
-            v = (st[2 * d : 3 * d] / nd.clamp_min(1.0) - m * m).clamp_min(0.0)
-            n = int(st[-1].item())
-        tot = self.count + nd
+            denom = nd.clamp_min(1.0)
+            m = st[d : 2 * d] / denom
+            v = (st[2 * d : 3 * d] / denom - m * m).clamp_min(0.0)
+            n_eff = st[-1]
+        tot = (self.count + nd).clamp_min(1.0)
         delta = m - self.mean
         # Once the count saturates the statistics freeze; the test stays on the device so that an update
         # never reads the count on the host (a CUDA graph cannot, and a read drains the stream).
-        live = self.count < self.max_count
+        under_cap = self.count < self.max_count
+        live = under_cap & (nd > 0)
         self.mean.copy_(torch.where(live, self.mean + delta * nd / tot, self.mean))
         self.var.copy_(torch.where(live, (self.var * self.count + v * nd + delta**2 * self.count * nd / tot) / tot, self.var))
-        self.count.copy_(torch.where(live, self.count + n, self.count))
+        self.count.copy_(torch.where(under_cap, self.count + n_eff, self.count))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return (x - self.mean) / torch.sqrt(self.var + self.eps**2)

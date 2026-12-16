@@ -59,7 +59,13 @@ def _bake_object_sdf_grid(mesh_path: str, mesh_scale: float, extent: float, N: i
     if mesh_scale != 1.0:
         mesh.apply_scale(mesh_scale)
     if len(mesh.faces) > 16000:
-        decim = mesh.simplify_quadric_decimation(face_count=16000)
+        try:
+            decim = mesh.simplify_quadric_decimation(face_count=16000)
+        except ModuleNotFoundError as exc:
+            raise ModuleNotFoundError(
+                "Baking SDFs for meshes with >16,000 faces requires 'fast-simplification'. "
+                "Install it via `pip install fast-simplification` or `pip install -e \".[sdf]\"`."
+            ) from exc
         if isinstance(decim, trimesh.Trimesh) and len(decim.faces) > 0:
             mesh = decim
 
@@ -275,7 +281,9 @@ def query_object_sdf(
     local = mv3(obj_R.transpose(-1, -2).unsqueeze(-3), pts - obj_p.unsqueeze(-2))
     if mirror_obj:
         local = local * const((1.0, -1.0, 1.0), local)
-    u = (local / SDF_EXTENT).clamp(-1.0, 1.0) + 1.0
+    finite = torch.isfinite(local).all(-1)
+    safe_local = torch.where(finite.unsqueeze(-1), local, torch.zeros_like(local))
+    u = (safe_local / SDF_EXTENT).clamp(-1.0, 1.0) + 1.0
     idx = u * (0.5 * (SDF_N - 1))
 
     s = slot.unsqueeze(-1)
@@ -313,4 +321,5 @@ def query_object_sdf(
     if mirror_obj and channels > 1:
         sign_v = const((1.0, -1.0, 1.0), out).view(3, *[1] * (out.dim() - 1))
         out = torch.cat((out[:1], out[1:4] * sign_v, out[4:]), 0)
+    out = torch.where(finite.unsqueeze(0), out, torch.full_like(out, float("nan")))
     return out[0] if channels == 1 else out.movedim(0, -1)

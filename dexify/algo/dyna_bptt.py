@@ -115,6 +115,7 @@ class DynaBPTTTrainer:
         self._gn = torch.zeros((), device=self.device)
         self._Xf: torch.Tensor | None = None
         self._Yf: torch.Tensor | None = None
+        self._Wf: torch.Tensor | None = None
         # What the next log line reports: the values of the latest iteration, kept on the device.
         self._last: dict[str, torch.Tensor] = {k: torch.zeros((), device=self.device) for k in _LOG_KEYS}
         self._sdf_gen = getattr(motion, "sdf_gen", 0)
@@ -193,8 +194,8 @@ class DynaBPTTTrainer:
         cf = self.mdp.critic_features(S, f, normalize_xi(xi, self.mdp.hand), kc, sg)
         return torch.cat((cf, self.mdp.goal(S, f, self.K, kc)), -1)
 
-    def _v_loss(self, X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
-        return ((self.critic(X) - Y) ** 2).mean()
+    def _v_loss(self, X: torch.Tensor, Y: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+        return (((self.critic(X) - Y) ** 2) * W).sum() / W.sum().clamp_min(1.0)
 
     def _wm_norm_io(self, S, a, f, xi, S1, kc):
         return self.wm.inputs(S, a, f, xi, kc), self.wm.targets(S, S1)
@@ -206,7 +207,8 @@ class DynaBPTTTrainer:
         total = 0.0
         for j in range(self.algo.wm_window):
             S = self.wm.step(S, a[:, j], f[:, j], xi[:, j], obj_table=tab)
-            err = self.wm.state_error(S, self._unflatten(s1[:, j]))
+            s1_j = torch.where((mask[:, j] > 0).unsqueeze(-1), s1[:, j], s[:, 0])
+            err = self.wm.state_error(S, self._unflatten(s1_j))
             total = total + ((err / std) ** 2).mean(-1) * mask[:, j]
         return (total / self.algo.wm_window).mean()
 
@@ -259,15 +261,25 @@ class DynaBPTTTrainer:
         self._S_act, self._kc_act = S, kc
         return env.control()
 
+    def _update_wm_norms(
+        self, S: tuple[torch.Tensor, ...], tr: dict[str, torch.Tensor], kc: dict[str, Any]
+    ) -> None:
+        valid = tr.get("valid")
+        s1 = tr["s1"]
+        if valid is not None:
+            s1 = torch.where(valid.unsqueeze(-1), s1, tr["s"])
+        S1 = self._unflatten(s1)
+        wm_in, wm_tgt = self._wm_norm_io_fn(S, tr["a"], tr["f"], tr["xi"], S1, kc)
+        w = None if valid is None else valid.unsqueeze(-1)
+        self.wm.in_norm.update(wm_in, w)
+        self.wm.out_norm.update(wm_tgt, w)
+
     @torch.no_grad()
     def _post_body(self, tr: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Collect step after the physics: the transition into the buffer and the world-model
         normalizers (the post graph of ``GraphedStepper``, around ``env.assess``)."""
         self.buf.add_at(tr, self.buf.ptr_dev)
-        S1 = self._unflatten(tr["s1"])
-        wm_in, wm_tgt = self._wm_norm_io_fn(self._S_act, tr["a"], tr["f"], tr["xi"], S1, self._kc_act)
-        self.wm.in_norm.update(wm_in)
-        self.wm.out_norm.update(wm_tgt)
+        self._update_wm_norms(self._S_act, tr, self._kc_act)
         self._sim_r.add_(tr["r"].mean())
         return tr
 
@@ -308,11 +320,8 @@ class DynaBPTTTrainer:
         self.buf.add(tr)
         self.sim_steps += self.env.num_envs
 
-        # Update WM input/output normalizers from live transition
-        S1 = self._unflatten(tr["s1"])
-        wm_in, wm_tgt = self._wm_norm_io_fn(S, tr["a"], tr["f"], tr["xi"], S1, kc)
-        self.wm.in_norm.update(wm_in)
-        self.wm.out_norm.update(wm_tgt)
+        # Update WM input/output normalizers from live transition (excluding numerically invalid rows)
+        self._update_wm_norms(S, tr, kc)
         return tr
 
     # ---- World model ------------------------------------------------------------------------------------
@@ -356,7 +365,7 @@ class DynaBPTTTrainer:
         for _ in range(32):
             s, h = self.buf.starts(2 * batch_size, self.hist)
             last = self.motion.clip_end[self.motion.clip_id[s["f"]]] - 1
-            ok = s["f"] + self.HZ < last
+            ok = (s["f"] + self.HZ < last) & s["valid"] & h["valid"].all(-1)
             idx = ok.nonzero(as_tuple=False).flatten()[: batch_size - n]
             if len(idx) > 0:
                 starts.append({k: v[idx] for k, v in s.items()})
@@ -379,7 +388,8 @@ class DynaBPTTTrainer:
         falls short; if it did, the last rows would be unfiltered starts, as in the baseline's top-up."""
         s, h = self.buf.starts(2 * batch_size, self.hist)
         last = self.motion.clip_end[self.motion.clip_id[s["f"]]] - 1
-        order = torch.argsort((s["f"] + self.HZ < last).to(torch.int8), dim=0, descending=True, stable=True)[:batch_size]
+        ok = (s["f"] + self.HZ < last) & s["valid"] & h["valid"].all(-1)
+        order = torch.argsort(ok.to(torch.int8), dim=0, descending=True, stable=True)[:batch_size]
         return {k: v[order] for k, v in s.items()}, {k: v[order] for k, v in h.items()}
 
     def _policy_core(
@@ -409,7 +419,7 @@ class DynaBPTTTrainer:
             torch.compiler.cudagraph_mark_step_begin()
         self.opt_pi.zero_grad(set_to_none=set_to_none)
         S = S0
-        a_prev2 = h["a_prev"][:, -2] if self.hist > 1 else a_prev
+        a_prev2 = s["a_prev2"]
         rs, ds, states = [], [], []
         states.append((tuple(x.detach() for x in S), f))
         for _ in range(self.HZ):
@@ -450,10 +460,16 @@ class DynaBPTTTrainer:
             if use_real:
                 w = self.buf.recent_windows(self.algo.critic_real, self.algo.critic_real_len, self.algo.critic_real_recent)
                 kw, nr = w["f"].shape[1], w["f"].shape[0]
+                val = w["valid"]
                 f1w = torch.minimum(w["f"] + 1, self.motion.clip_end[self.motion.clip_id[w["f"]]] - 1)
+                s1_safe = torch.where(val.unsqueeze(-1), w["s1"], w["s"])
                 Xr = self._critic_in_fn(self._unflatten(w["s"].flatten(0, 1)), w["f"].flatten(0, 1), w["xi"].flatten(0, 1)).unflatten(0, (nr, kw))
-                Xr1 = self._critic_in_fn(self._unflatten(w["s1"].flatten(0, 1)), f1w.flatten(0, 1), w["xi"].flatten(0, 1)).unflatten(0, (nr, kw))
-                self.critic.norm.update(torch.cat((X.flatten(0, 1), Xr.flatten(0, 1)), 0))
+                Xr1 = self._critic_in_fn(self._unflatten(s1_safe.flatten(0, 1)), f1w.flatten(0, 1), w["xi"].flatten(0, 1)).unflatten(0, (nr, kw))
+                X_all = torch.cat((X.flatten(0, 1), Xr.flatten(0, 1)), 0)
+                w_norm = torch.cat(
+                    (torch.ones(X.shape[0] * X.shape[1], 1, device=self.device), val.reshape(-1, 1).float()), 0
+                )
+                self.critic.norm.update(X_all, w_norm)
             else:
                 self.critic.norm.update(X)
 
@@ -467,27 +483,32 @@ class DynaBPTTTrainer:
             targets = torch.stack(targets_list[::-1])
             Xf = X[:-1].reshape(-1, X.shape[-1])
             Yf = targets.reshape(-1)
+            Wf = torch.ones_like(Yf)
 
             if use_real:
                 V1 = self.critic(Xr1)
-                nb = 1.0 - (w["done"] & ~w["trunc"]).float()
-                cut = w["done"]
-                G = w["r"][:, -1] + self.algo.gamma * nb[:, -1] * V1[:, -1]
+                val_f = val.float()
+                nb = (1.0 - (w["done"] & ~w["trunc"]).float()) * val_f
+                cut = w["done"] | ~val
+                r_safe = torch.where(val, w["r"], torch.zeros_like(w["r"]))
+                G = r_safe[:, -1] + self.algo.gamma * nb[:, -1] * V1[:, -1]
                 real_t = [G]
                 for j in range(kw - 2, -1, -1):
-                    G = w["r"][:, j] + self.algo.gamma * nb[:, j] * torch.where(
+                    G = r_safe[:, j] + self.algo.gamma * nb[:, j] * torch.where(
                         cut[:, j], V1[:, j], (1.0 - self.algo.lam) * V1[:, j] + self.algo.lam * G
                     )
                     real_t.append(G)
                 real_t_t = torch.stack(real_t[::-1], 1)
                 Xf = torch.cat((Xf, Xr.flatten(0, 1)), 0)
                 Yf = torch.cat((Yf, real_t_t.flatten()), 0)
-        return gn, J.mean().detach(), Xf, Yf
+                Wf = torch.cat((Wf, val_f.flatten()), 0)
+        return gn, J.mean().detach(), Xf, Yf, Wf
 
     def _critic_fit(
         self,
         Xf: torch.Tensor,
         Yf: torch.Tensor,
+        Wf: torch.Tensor,
         randperm: Callable[..., torch.Tensor],
         set_to_none: bool,
     ) -> torch.Tensor:
@@ -503,7 +524,7 @@ class DynaBPTTTrainer:
                 self.opt_critic.zero_grad(set_to_none=set_to_none)
                 if mark_cg:
                     torch.compiler.cudagraph_mark_step_begin()
-                vl = self._v_loss_fn(Xf[idx], Yf[idx])
+                vl = self._v_loss_fn(Xf[idx], Yf[idx], Wf[idx])
                 vl.backward()
                 nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
                 self.opt_critic.step()
@@ -521,7 +542,9 @@ class DynaBPTTTrainer:
     def _pi_body(self) -> None:
         """The policy update up to its optimizer step (gradient, clipping, critic targets)."""
         s, h = self._valid_starts(self.algo.pi_batch_size)
-        gn, imag_ret, self._Xf, self._Yf = self._policy_core(s, h, cumprod_without_host_sync, set_to_none=False)
+        gn, imag_ret, self._Xf, self._Yf, self._Wf = self._policy_core(
+            s, h, cumprod_without_host_sync, set_to_none=False
+        )
         self._gn.copy_(gn)
         self._last["imag_ret"].copy_(imag_ret)
 
@@ -531,7 +554,7 @@ class DynaBPTTTrainer:
             self.ema.update()
 
     def _critic_body(self) -> None:
-        self._last["v_loss"].copy_(self._critic_fit(self._Xf, self._Yf, _argsort_perm, set_to_none=False))
+        self._last["v_loss"].copy_(self._critic_fit(self._Xf, self._Yf, self._Wf, _argsort_perm, set_to_none=False))
 
     def _graphed_policy_and_critic_update(self) -> dict[str, float]:
         self._pi_update()
@@ -557,7 +580,7 @@ class DynaBPTTTrainer:
             return self._graphed_policy_and_critic_update()
 
         s, h = self._sample_valid_starts(self.algo.pi_batch_size)
-        gn_t, J_mean, Xf, Yf = self._policy_core(
+        gn_t, J_mean, Xf, Yf, Wf = self._policy_core(
             s, h, lambda d: torch.cumprod(d, 0), set_to_none=True,
             mark_step=self.algo.imag_compile_mode != "default" and self.device.type == "cuda",
         )
@@ -571,7 +594,7 @@ class DynaBPTTTrainer:
             self.gn_hist.append(gn)
             del self.gn_hist[:-500]
 
-        v_loss = self._critic_fit(Xf, Yf, torch.randperm, set_to_none=True)
+        v_loss = self._critic_fit(Xf, Yf, Wf, torch.randperm, set_to_none=True)
         return {
             "imag_ret": float(J_mean),
             "pi_gn": gn,

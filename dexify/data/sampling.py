@@ -2,7 +2,7 @@
 
 Supports:
 - Single-hand vs two-hand environment split (`bi_env_frac`) with independent weighting (`single_alloc` / `bi_alloc`)
-- Per-source-prefix environment shares (`src_share`, e.g. `{"rk": 0.5, "ZY": 0.12}`)
+- Per-source-prefix environment shares (`src_share`, e.g. `{"rk": 0.5, "ZY": 0.12}` or scoped `{"bi:rk": 0.5, "single:ZY": 0.12}`)
 - Fixed allocation (`resample_every == 0`, with `min_envs_per_object`) or unbiased fractional resampling (`resample_every > 0`)
 """
 
@@ -12,6 +12,15 @@ import torch
 
 from ..config import DataConfig
 from .motion import MotionDataset
+
+
+def _parse_src_share_key(key: str) -> tuple[int | None, str]:
+    """Parse optional pool scope from a ``src_share`` key (``"bi:<prefix>"`` or ``"single:<prefix>"``)."""
+    if key.startswith("bi:"):
+        return 1, key[3:]
+    if key.startswith("single:"):
+        return 0, key[7:]
+    return None, key
 
 
 def _weights_for(counts: torch.Tensor, alloc: str) -> torch.Tensor:
@@ -55,7 +64,7 @@ class EnvSampler:
         parts: list[tuple[int | None, int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         if can_split:
             assert m.frame_active is not None
-            two_clip = m.frame_active[m.clip_start][:, 1]
+            two_clip = m.frame_active[m.clip_start].all(-1)
             has = [
                 torch.zeros(nobj, dtype=torch.bool, device=dev).index_fill_(0, m.obj_slot[two_clip == bool(t)], True)
                 for t in (0, 1)
@@ -63,7 +72,7 @@ class EnvSampler:
             has0 = has[0][slots].any()
             has1 = has[1][slots].any()
             if has0 and has1:
-                two_f = m.frame_active[:, 1]
+                two_f = m.frame_active.all(-1)
                 n_bi = int(round(float(self.cfg.bi_env_frac) * self.num_envs))
                 for t, n_t in ((1, n_bi), (0, self.num_envs - n_bi)):
                     if n_t <= 0:
@@ -95,8 +104,17 @@ class EnvSampler:
             groups: list[tuple[torch.Tensor, torch.Tensor, int]] = []
             left = n_t
             f_all = torch.bincount(m.frame_slot[fmask], minlength=nobj).float()[objs].clamp_min(1.0)
-            for prefix, frac in src_share.items():
+            for raw_prefix, frac in src_share.items():
+                scope, prefix = _parse_src_share_key(raw_prefix)
+                if t is not None and scope is not None and scope != t:
+                    continue
                 clip_is = torch.tensor([name.startswith(prefix) for name in m.names], dtype=torch.bool, device=dev)
+                if t is None and scope is not None:
+                    if m.frame_active is not None and m.frame_active.shape[-1] > 1:
+                        two_c = m.frame_active[m.clip_start].all(-1)
+                        clip_is = clip_is & (two_c if scope == 1 else ~two_c)
+                    elif scope == 1:
+                        continue
                 if not clip_is.any():
                     continue
                 f_src = torch.bincount(m.frame_slot[fmask & clip_is[m.clip_id]], minlength=nobj).float()[objs]

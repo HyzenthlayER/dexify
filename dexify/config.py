@@ -110,6 +110,9 @@ class SimConfig:
     nccdmax: int = 64
     solref: tuple[float, float] | None = None  # optional MuJoCo (timeconst, dampratio) override
     disk_static: bool = True
+    # Upper bound on physics speeds (m/s, rad/s) for a numerically valid transition (0 disables speed check).
+    # Distinct from MDP termination thresholds so numerical blowups are excluded from WM/critic statistics.
+    physics_max_vel: float = 1e4
     wrist: WristConfig = field(default_factory=WristConfig)
     finger: FingerConfig = field(default_factory=FingerConfig)
     dr: PhysicsDRConfig = field(default_factory=PhysicsDRConfig)

@@ -83,20 +83,52 @@ class SimBackendAdapter(Protocol):
     ) -> SimBackend: ...
 
 
-def step_outcome(mdp: DexMDP, motion: MotionDataset, S1, f, a_used, first, a_prev, a_prev2, ep_step1):
-    """Pure-torch step reward, termination, and timeout (compiled when algo.compile=True)."""
+def state_is_valid(S: tuple[torch.Tensor, ...], max_vel: float = 1e4) -> torch.Tensor:
+    """Per-env numerical validity mask for a physics state ``S = (q, qd, p, R, v, w)``."""
+    valid = torch.isfinite(S[0]).flatten(1).all(-1)
+    for x in S[1:]:
+        valid = valid & torch.isfinite(x).flatten(1).all(-1)
+    if max_vel > 0:
+        _, qd, _, _, obj_v, obj_w = S
+        valid = (
+            valid
+            & (qd.abs() <= max_vel).all(-1)
+            & (obj_v.norm(dim=-1) <= max_vel)
+            & (obj_w.norm(dim=-1) <= max_vel)
+        )
+    return valid
+
+
+def step_outcome(
+    mdp: DexMDP,
+    motion: MotionDataset,
+    S1,
+    f,
+    a_used,
+    first,
+    a_prev,
+    a_prev2,
+    ep_step1,
+    physics_valid: torch.Tensor | None = None,
+    max_vel: float = 1e4,
+):
+    """Pure-torch step reward, termination, timeout, and numerical validity (compiled when algo.compile=True)."""
+    valid = state_is_valid(S1, max_vel)
+    if physics_valid is not None:
+        valid = valid & physics_valid
     fm = first.unsqueeze(1)
     ap = torch.where(fm, a_used, a_prev)
     ap2 = torch.where(fm, a_used, a_prev2)
     r, terms = mdp.reward(S1, f, a_used, ap, a_prev2=ap2, ep_step=ep_step1, terms=True)
+    r = torch.where(valid, r, torch.zeros_like(r))
     term = mdp.termination(S1, f, episode_step=ep_step1)
     pcd_check = (ep_step1 % mdp.rcfg.pcd_early_reset_interval) == 0
     pcd = mdp.obj_pcd_match(S1[2], S1[3], f, topk=0, squared=False)
-    term = term | (pcd_check & (pcd < mdp.rcfg.pcd_early_reset))
+    term = (term | (pcd_check & (pcd < mdp.rcfg.pcd_early_reset))) & valid
     clip_end = motion.clip_end[motion.clip_id[f]]
     timeout = (f + 1 >= clip_end - 1) | (ep_step1 >= EPISODE_STEPS)
-    done = term | timeout
-    return r, terms, term, clip_end, timeout, done
+    done = term | timeout | ~valid
+    return r, terms, term, clip_end, timeout, done, valid
 
 
 class BaseTrackingBackend:
@@ -164,7 +196,7 @@ class BaseTrackingBackend:
             self.bin_group, self.env_group = self.bin_slot, self.env_slot
         else:
             assert self.motion.frame_active is not None
-            bin_type = self.motion.frame_active[self.motion.bin_start][:, 1].long()
+            bin_type = self.motion.frame_active[self.motion.bin_start].all(-1).long()
             ect = torch.as_tensor(env_clip_type, dtype=torch.long, device=self.device)
             self.bin_group = 2 * self.bin_slot + bin_type
             self.env_group = 2 * self.env_slot + ect
@@ -213,6 +245,10 @@ class BaseTrackingBackend:
         self.last_target = target
         return a_used, target, first
 
+    def physics_valid(self) -> torch.Tensor | None:
+        """Optional backend-supplied per-env numerical validity mask (``None`` means use state check only)."""
+        return None
+
     def _finalize_step(
         self,
         S: tuple[torch.Tensor, ...],
@@ -227,18 +263,30 @@ class BaseTrackingBackend:
         contact: torch.Tensor,
     ) -> dict[str, Any]:
         ep_step1 = ep_step + 1
-        r, terms, term, clip_end, timeout, done = self.outcome_fn(
-            self.mdp, self.motion, S1, f, a_used, first, a_prev, a_prev2, ep_step1
+        r, terms, term, clip_end, timeout, done, valid = self.outcome_fn(
+            self.mdp,
+            self.motion,
+            S1,
+            f,
+            a_used,
+            first,
+            a_prev,
+            a_prev2,
+            ep_step1,
+            self.physics_valid(),
+            self.cfg.physics_max_vel,
         )
         out: dict[str, Any] = {
             "s": self._flatten(S),
             "a": a_used,
             "a_prev": a_prev,
+            "a_prev2": a_prev2,
             "f": f,
             "s1": self._flatten(S1),
             "r": r,
             "term": term,
             "done": done,
+            "valid": valid,
             "ep_step": ep_step,
             "xi": xi,
             "terms": terms,
@@ -249,19 +297,21 @@ class BaseTrackingBackend:
         self.f = torch.minimum(f + 1, clip_end - 1) if self.eval_mode else f + 1
         self.ep_step = ep_step1
         self.a_prev2 = torch.where(first.unsqueeze(1), a_used, a_prev)
-        self.a_prev = a_used
+        self.a_prev = a_used.clone()
         if self.eval_mode:
             return out
 
         ids = done.nonzero(as_tuple=False).squeeze(-1)
         if len(ids) > 0:
-            T = self.ep_step[ids].float()
-            boot = torch.where(term[ids], 0.0, (self.gamma**T) * (self.ep_ret[ids] / T) / (1.0 - self.gamma))
-            G = self.ep_disc_ret[ids] + boot
-            b = self.start_bin[ids]
-            self.bin_G.index_put_((b,), 0.8 * self.bin_G[b] + 0.2 * G)
-            out["ep_len"] = T
-            out["ep_ret_norm"] = self.ep_ret[ids] / (T * self.max_step_reward)
+            v_ids = (done & valid).nonzero(as_tuple=False).squeeze(-1)
+            if len(v_ids) > 0:
+                T = self.ep_step[v_ids].float()
+                boot = torch.where(term[v_ids], 0.0, (self.gamma**T) * (self.ep_ret[v_ids] / T) / (1.0 - self.gamma))
+                G = self.ep_disc_ret[v_ids] + boot
+                b = self.start_bin[v_ids]
+                self.bin_G.index_put_((b,), 0.8 * self.bin_G[b] + 0.2 * G)
+                out["ep_len"] = T
+                out["ep_ret_norm"] = self.ep_ret[v_ids] / (T * self.max_step_reward)
             self.reset(ids)
         return out
 
@@ -410,18 +460,30 @@ class BaseTrackingBackend:
         S1 = self.state()
         old, first, a_used = self._old, self._first, self._a_used
         ep_step1 = old["ep_step"] + 1
-        r, _, term, clip_end, timeout, done = self.outcome_fn(
-            self.mdp, self.motion, S1, old["f"], a_used, first, old["a_prev"], old["a_prev2"], ep_step1
+        r, _, term, clip_end, timeout, done, valid = self.outcome_fn(
+            self.mdp,
+            self.motion,
+            S1,
+            old["f"],
+            a_used,
+            first,
+            old["a_prev"],
+            old["a_prev2"],
+            ep_step1,
+            self.physics_valid(),
+            self.cfg.physics_max_vel,
         )
         tr: dict[str, torch.Tensor] = {
             "s": old["s"],
             "a": a_used,
             "a_prev": old["a_prev"],
+            "a_prev2": old["a_prev2"],
             "f": old["f"],
             "s1": self._flatten(S1),
             "r": r,
             "term": term,
             "done": done,
+            "valid": valid,
             "ep_step": old["ep_step"],
             "xi": old["xi"],
         }
@@ -430,10 +492,11 @@ class BaseTrackingBackend:
         T = ep_step1.float()
         boot = torch.where(term, 0.0, (self.gamma**T) * (ep_ret / T) / (1.0 - self.gamma))
         b = self.start_bin
-        # Return estimate of each ended episode into the EMA of its start bin; episodes that share a
+        # Return estimate of each validly ended episode into the EMA of its start bin; episodes that share a
         # bin all count (the baseline keeps one of them).
-        cnt = torch.zeros_like(self.bin_G).scatter_add_(0, b, done.float())
-        self.bin_G.index_add_(0, b, torch.where(done, 0.2 * (disc_ret + boot - self.bin_G[b]), 0.0) / cnt[b].clamp_min(1.0))
+        v_done = done & valid
+        cnt = torch.zeros_like(self.bin_G).scatter_add_(0, b, v_done.float())
+        self.bin_G.index_add_(0, b, torch.where(v_done, 0.2 * (disc_ret + boot - self.bin_G[b]), 0.0) / cnt[b].clamp_min(1.0))
         frames, bins = self._sample_frames_all(done.any())
         self.reset_worlds(done, frames, bins)
         m = done.unsqueeze(-1)
@@ -446,9 +509,6 @@ class BaseTrackingBackend:
         self.start_bin.copy_(torch.where(done, bins, b))
         self.ep_disc_ret.copy_(torch.where(done, 0.0, disc_ret))
         self.ep_ret.copy_(torch.where(done, 0.0, ep_ret))
-        # The eager step hands out ``a_used`` itself as the new ``a_prev`` and the reset then zeroes the
-        # ended rows, so the transition it stores carries a zero action there; keep that as it is.
-        self._a_used.masked_fill_(m, 0.0)
         return tr
 
     def raise_if_invalid(self) -> None:

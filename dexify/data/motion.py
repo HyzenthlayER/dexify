@@ -349,11 +349,13 @@ class MotionDataset:
         self._resident_slots = slots_u
 
     def align_bins(self, bin_frames: int = 60) -> None:
-        """1-second clip-aligned bins (fixes reset_fix bug by construction)."""
+        """1-second clip-aligned bins over valid transition start frames ``[0, n - 1)``."""
         lens = (self.clip_end - self.clip_start).tolist()
         bin_clip, bin_start = [], []
         for c, n in enumerate(lens):
-            for b in range(-(-n // bin_frames)):
+            if n < 2:
+                raise ValueError(f"Clip {c} ({self.names[c]!r}) has length {n} < 2; at least 2 frames are required.")
+            for b in range(-(-(n - 1) // bin_frames)):
                 bin_clip.append(c)
                 bin_start.append(int(self.clip_start[c]) + b * bin_frames)
         self.bin_clip = torch.tensor(bin_clip, device=self.device)

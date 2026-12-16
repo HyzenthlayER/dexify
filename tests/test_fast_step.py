@@ -149,7 +149,7 @@ class TestFastStep(unittest.TestCase):
                 a = torch.rand(self.N, env.nj) * 2 - 1
                 rng = torch.get_rng_state()
                 out = env.step(a.clone())
-                out = {k: v.clone() if torch.is_tensor(v) else v for k, v in out.items()}  # a_prev aliases out["a"]
+                out = {k: v.clone() if torch.is_tensor(v) else v for k, v in out.items()}
                 after = _snapshot(env)
                 _restore(env, before)
                 torch.set_rng_state(rng)
@@ -160,7 +160,7 @@ class TestFastStep(unittest.TestCase):
                 fast = _snapshot(env)
                 keep = ~out["done"]
                 restarted += int(out["done"].sum())
-                for name in ("a", "a_prev", "f", "r", "term", "done", "ep_step", "xi"):
+                for name in ("a", "a_prev", "a_prev2", "f", "r", "term", "done", "valid", "ep_step", "xi"):
                     self.assertEqual(_max_diff(torch.as_tensor(out[name]), torch.as_tensor(tr[name])), 0.0, name)
                 self.assertEqual(_max_diff(out["s"], tr["s"]), 0.0)
                 self.assertEqual(_max_diff(out["s1"], tr["s1"], keep), 0.0)
@@ -236,7 +236,7 @@ class TestSyncFreeBufferSamplers(unittest.TestCase):
         buf.real_envs = torch.tensor([1, 3])
         r = buf.recent_windows(2000, 4, 5)
         r_ages = r["f"].flatten().long().view(2000, 4)
-        self.assertTrue(bool(((r_ages[:, 0] >= 1) & (r_ages[:, 0] <= 6)).all()))  # lo = size - recent - k
+        self.assertTrue(bool(((r_ages[:, 0] >= 5) & (r_ages[:, 0] <= 6)).all()))  # windows stay inside newest 5 rows [5..9]
 
         row = buf.ptr_dev.clone()
         buf.add_at({k: torch.full(buf.d[k].shape[1:], 7).to(buf.d[k].dtype) for k in buf.fields}, row)

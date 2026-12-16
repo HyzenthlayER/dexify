@@ -29,6 +29,7 @@ from ..config import SimConfig
 from ..core.rotations import mat_to_quat, mv3, quat_to_mat
 from ..data.inertial import object_inertial
 from ..data.motion import MotionDataset
+from ..mdp.features import disk_radius_bucket
 from ..mdp.obs import DexMDP
 from ..registry import REGISTRY
 from ..robots.spec import HandSpec
@@ -846,7 +847,7 @@ class UniLabMJWarpBackend(BaseTrackingBackend):
         free = torch.ones(B, count, dtype=torch.bool, device=self.device)
         used = disks[..., 3] > 0
         placed = torch.zeros_like(used)
-        bucket = (disks[..., 3].unsqueeze(2) > self._disk_radii - 1e-6).sum(2).clamp(max=len(DISK_RADII) - 1)
+        bucket = disk_radius_bucket(disks[..., 3], self._disk_radii)
         for exact in (True, False):
             for s in range(disks.shape[1]):
                 d = disks[:, s]
