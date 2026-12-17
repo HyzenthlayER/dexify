@@ -14,6 +14,7 @@ from unittest import mock
 import torch
 import trimesh
 
+from dexify.algo import DynaBPTTTrainer
 from dexify.config import DataConfig, ObsConfig, RewardConfig, SimConfig, WristConfig, load_config
 from dexify.core.buffer import ReplayBuffer
 from dexify.core.kinematics import HandKinematics
@@ -21,8 +22,9 @@ from dexify.core.nn import RunningNorm
 from dexify.data.motion import PCD_POINTS, MotionDataset
 from dexify.data.sampling import EnvSampler
 from dexify.data.sdf_cache import SDF_NC, _bake_object_sdf_grid, query_object_sdf
-from dexify.mdp.features import SCENE_DISK_RADII, action_jerk, disk_radius_bucket, scene_sdf
+from dexify.mdp.features import SCENE_DISK_RADII, action_jerk, disk_radius_bucket, normalize_xi, scene_sdf, xi_dim
 from dexify.mdp.obs import SHAPE2_DIM, DexMDP
+from dexify.models import ContactWorldModel, PointNetPolicy, PrivilegedCritic
 from dexify.sim.base import DISK_RADII, BaseTrackingBackend, step_outcome
 from dexify.sim.unilab_mjwarp import UniLabMJWarpBackend
 from tests._synthetic import build_synthetic_workspace
@@ -422,6 +424,89 @@ class TestCoreInvariants(unittest.TestCase):
         bi_rk_scoped = [n for t, n, objs, _ in s_scoped.pool if t == 1 and objs.tolist() == [2]]
         self.assertEqual(single_groups, [(100, [0, 1])])
         self.assertEqual(bi_rk_scoped, [50])
+
+    def test_11_imagination_starts_scarce_and_zero_valid_no_oob(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            spec, data_dir, motion_path = build_synthetic_workspace(Path(td))
+            cfg = load_config(
+                "configs/train/dexify_v1_xhand.yaml",
+                overrides=[
+                    "sim.num_envs=2",
+                    "algo.compile=false",
+                    "algo.amp=fp32",
+                    "algo.cuda_graphs=false",
+                    "algo.buffer_steps=16",
+                    "algo.horizon=24",
+                    "algo.pi_batch_size=8",
+                    "algo.critic_real=0",
+                    "obs.hist=4",
+                    "models.world_model.hidden=[32]",
+                    "models.policy.enc_hidden=[32]",
+                    "models.policy.dec_hidden=[32]",
+                    "models.critic.hidden=[32]",
+                ],
+            )
+            cfg.models.world_model.hidden = (32,)
+            cfg.models.policy.enc_hidden = (32,)
+            cfg.models.policy.dec_hidden = (32,)
+            cfg.models.critic.hidden = (32,)
+            kins = [HandKinematics(spec, side=s, device="cpu", data_dir=data_dir) for s in ("right", "left")]
+            motion = MotionDataset(motion_path, spec, device="cpu", hands=("right", "left"), sdf_margin=0.1)
+            mdp = DexMDP(spec, kins, motion, cfg.obs, cfg.rewards, cfg.sim.wrist)
+            env = _ToyBackend(2, motion, mdp)
+            f0 = torch.zeros(1, dtype=torch.long)
+            S0 = (motion.q[f0], motion.qd[f0], motion.obj_p[f0], motion.obj_R[f0], motion.obj_v[f0], motion.obj_w[f0])
+            xi0 = torch.zeros(1, xi_dim(spec))
+            goal_dim = mdp.goal(S0, f0, cfg.obs.goal_frames).shape[-1]
+            crit_dim = mdp.critic_features(S0, f0, normalize_xi(xi0, spec)).shape[-1] + goal_dim
+            wm = ContactWorldModel(mdp, hidden=cfg.models.world_model.hidden)
+            pi = PointNetPolicy(
+                obs_dim=mdp.obs_dim,
+                goal_dim=goal_dim,
+                shape_dim=mdp.shape_dim,
+                num_joints_per_hand=spec.num_joints,
+                hands=mdp.H,
+                hist=cfg.obs.hist,
+                enc_hidden=cfg.models.policy.enc_hidden,
+                dec_hidden=cfg.models.policy.dec_hidden,
+                pnet_ckpt=False,
+            )
+            critic = PrivilegedCritic(crit_dim, hidden=cfg.models.critic.hidden)
+            trainer = DynaBPTTTrainer(cfg, env, motion, mdp, wm, pi, critic, log_dir=Path(td) / "logs")
+
+            # Case 1: Zero valid starts (all buffer rows sit at the final frame of the last clip or carry NaN/invalid).
+            last_frame = motion.total_frames - 1
+            for _ in range(6):
+                tr = {k: torch.zeros(trainer.buf.d[k].shape[1:], dtype=trainer.buf.d[k].dtype) for k in trainer.buf.fields}
+                tr["f"] = torch.full((2,), last_frame, dtype=torch.long)
+                tr["s"][0] = float("nan")
+                tr["valid"] = torch.tensor([False, True])
+                trainer.buf.add(tr)
+
+            for sampler_fn in (trainer._sample_valid_starts, trainer._valid_starts):
+                s, h = sampler_fn(8)
+                self.assertFalse(bool(s["start_ok"].any()))
+                count_before = float(trainer.critic.norm.count)
+                gn, imag_ret, Xf, Yf, Wf = trainer._policy_core(s, h, lambda d: torch.cumprod(d, 0), set_to_none=True)
+                self.assertEqual(float(gn), 0.0)
+                self.assertEqual(float(imag_ret), 0.0)
+                self.assertEqual(float(Wf.sum()), 0.0)
+                self.assertEqual(float(trainer.critic.norm.count), count_before)
+                self.assertTrue(bool(torch.isfinite(Xf).all() and torch.isfinite(Yf).all()))
+
+            # Case 2: Scarce valid starts (only 1 valid row with clip_len > HZ; all other rows invalid/near-end).
+            trainer.HZ = 4
+            tr_ok = {k: torch.zeros(trainer.buf.d[k].shape[1:], dtype=trainer.buf.d[k].dtype) for k in trainer.buf.fields}
+            tr_ok["f"] = torch.tensor([0, last_frame], dtype=torch.long)
+            tr_ok["ep_step"] = torch.tensor([0, 0], dtype=torch.long)
+            tr_ok["valid"] = torch.tensor([True, False])
+            trainer.buf.add(tr_ok)
+
+            for sampler_fn in (trainer._sample_valid_starts, trainer._valid_starts):
+                s, h = sampler_fn(8)
+                self.assertTrue(bool(s["start_ok"].all()))
+                self.assertTrue(bool((s["f"] == 0).all()))
+                self.assertTrue(bool(s["valid"].all()))
 
 
 if __name__ == "__main__":

@@ -226,7 +226,8 @@ class DynaBPTTTrainer:
         d = self.mdp.soft_termination(S1, f, kc=kc1)
         ap = torch.where(pend.unsqueeze(-1), a_used, a_prev)
         r = self.mdp.reward(S1, f, a_used, ap, a_prev2=a_prev2, ep_step=ep + 1, kc=kc1, sg=sg1)
-        f1 = f + 1
+        last = self.motion.clip_end[self.motion.clip_id[f]] - 1
+        f1 = torch.minimum(f + 1, last)
         o1 = self.mdp.add_noise(self.mdp.obs(S1, a_used, xi, f1, kc1), self.cfg.obs.noise_imag)
         o_hist1 = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
         return S1, a_used, o_hist1, f1, r, d, ep + 1, kc1, sg1
@@ -360,7 +361,13 @@ class DynaBPTTTrainer:
     # ---- Policy and critic ------------------------------------------------------------------------------
 
     def _sample_valid_starts(self, batch_size: int):
-        """Rejection-sample buffer starts whose clip does not end within the imagination horizon."""
+        """Rejection-sample buffer starts whose clip does not end within the imagination horizon.
+
+        If fewer than ``batch_size`` valid starts are found after 32 draws, repeat from the valid
+        starts already collected instead of topping up with invalid rows. Only if zero valid starts
+        exist does the batch fall back to unfiltered rows, flagged via ``start_ok`` so loss and
+        normalizer updates mask them out cleanly.
+        """
         starts, hists, n = [], [], 0
         for _ in range(32):
             s, h = self.buf.starts(2 * batch_size, self.hist)
@@ -373,24 +380,33 @@ class DynaBPTTTrainer:
                 n += len(idx)
                 if n >= batch_size:
                     break
+        if n == 0:
+            s, h = self.buf.starts(batch_size, self.hist)
+            s["start_ok"] = torch.zeros(batch_size, dtype=torch.bool, device=self.device)
+            return s, h
+        s_out = {k: torch.cat([d[k] for d in starts], 0) for k in starts[0]}
+        h_out = {k: torch.cat([d[k] for d in hists], 0) for k in hists[0]}
         if n < batch_size:
-            s, h = self.buf.starts(batch_size - n, self.hist)
-            starts.append(s)
-            hists.append(h)
-        return (
-            {k: torch.cat([d[k] for d in starts], 0) for k in starts[0]},
-            {k: torch.cat([d[k] for d in hists], 0) for k in hists[0]},
-        )
+            rep = torch.arange(batch_size, device=self.device) % n
+            s_out = {k: v[rep] for k, v in s_out.items()}
+            h_out = {k: v[rep] for k, v in h_out.items()}
+        s_out["start_ok"] = torch.ones(batch_size, dtype=torch.bool, device=self.device)
+        return s_out, h_out
 
     def _valid_starts(self, batch_size: int):
-        """``_sample_valid_starts`` without a host read: twice as many candidates as needed, the valid
-        ones first. About a tenth of the buffered frames sit this close to a clip end, so a batch never
-        falls short; if it did, the last rows would be unfiltered starts, as in the baseline's top-up."""
+        """``_sample_valid_starts`` without a host read: sort valid candidates first, then wrap
+        modulo ``n_ok`` whenever at least one valid candidate exists so invalid rows never enter the
+        batch; when ``n_ok == 0``, ``s["start_ok"]`` is all False and downstream masking zeros the update."""
         s, h = self.buf.starts(2 * batch_size, self.hist)
         last = self.motion.clip_end[self.motion.clip_id[s["f"]]] - 1
         ok = (s["f"] + self.HZ < last) & s["valid"] & h["valid"].all(-1)
-        order = torch.argsort(ok.to(torch.int8), dim=0, descending=True, stable=True)[:batch_size]
-        return {k: v[order] for k, v in s.items()}, {k: v[order] for k, v in h.items()}
+        order = torch.argsort(ok.to(torch.int8), dim=0, descending=True, stable=True)
+        n_ok = ok.long().sum()
+        pos = torch.arange(batch_size, device=self.device)
+        idx = order[torch.where(n_ok > 0, pos % n_ok.clamp_min(1), pos)]
+        s_out = {k: v[idx] for k, v in s.items()}
+        s_out["start_ok"] = ok[idx]
+        return s_out, {k: v[idx] for k, v in h.items()}
 
     def _policy_core(
         self,
@@ -399,16 +415,20 @@ class DynaBPTTTrainer:
         alive_fn: Callable[[torch.Tensor], torch.Tensor],
         set_to_none: bool,
         mark_step: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Imagination rollout, policy gradient and its clipping, and the critic targets: the part of the
         policy update before its optimizer step is decided. Returns the gradient norm, the imagined
-        return, and the (input, target) rows of the critic fit."""
-        S0 = self._unflatten(s["s"])
+        return, and the (input, target, weight) rows of the critic fit."""
+        start_ok = s.get("start_ok", torch.ones_like(s["f"], dtype=torch.bool))
+        s_flat = torch.where(start_ok.unsqueeze(-1), s["s"], torch.zeros_like(s["s"]))
+        h_ok = start_ok.unsqueeze(-1) & h["valid"]
+        h_flat = torch.where(h_ok.unsqueeze(-1), h["s"], torch.zeros_like(h["s"]))
+        S0 = self._unflatten(s_flat)
         xi, f, a_prev, ep = s["xi"], s["f"], s["a_prev"], s["ep_step"]
         pend = ep == 0
         with torch.no_grad():
             o_hist = self.mdp.add_noise(
-                self.mdp.obs(self._unflatten(h["s"]), h["a_prev"], h["xi"], h["f"]),
+                self.mdp.obs(self._unflatten(h_flat), h["a_prev"], h["xi"], h["f"]),
                 self.cfg.obs.noise_imag,
             )
             tab = self.wm_f.prepare_context() if self.cfg.models.world_model.obj_enc_once else None
@@ -440,7 +460,9 @@ class DynaBPTTTrainer:
         disc = self.algo.gamma ** torch.arange(self.HZ, device=self.device, dtype=torch.float32).unsqueeze(-1)
         v_end = self.critic_f(self._critic_in_fn(S, f, xi, kc, sg))
         J = (disc * c_t * r_t).sum(0) + (self.algo.gamma**self.HZ) * alive[-1] * v_end
-        pi_loss = -J.mean()
+        ok_f = start_ok.float()
+        J_mean = (J * ok_f).sum() / ok_f.sum().clamp_min(1.0)
+        pi_loss = -J_mean
         pi_loss.backward()
         gn = nn.utils.clip_grad_norm_(self.pi.parameters(), 1.0)
         nn.utils.clip_grad_value_(self.pi.parameters(), 0.1)
@@ -456,6 +478,7 @@ class DynaBPTTTrainer:
             ).unflatten(0, (self.HZ + 1, -1))  # (HZ + 1, B, crit_dim)
             del states
 
+            imag_w_norm = ok_f.unsqueeze(0).expand(self.HZ + 1, -1).reshape(-1, 1)
             use_real = self.algo.critic_real > 0 and self.buf.size >= self.algo.critic_real_len
             if use_real:
                 w = self.buf.recent_windows(self.algo.critic_real, self.algo.critic_real_len, self.algo.critic_real_recent)
@@ -466,12 +489,10 @@ class DynaBPTTTrainer:
                 Xr = self._critic_in_fn(self._unflatten(w["s"].flatten(0, 1)), w["f"].flatten(0, 1), w["xi"].flatten(0, 1)).unflatten(0, (nr, kw))
                 Xr1 = self._critic_in_fn(self._unflatten(s1_safe.flatten(0, 1)), f1w.flatten(0, 1), w["xi"].flatten(0, 1)).unflatten(0, (nr, kw))
                 X_all = torch.cat((X.flatten(0, 1), Xr.flatten(0, 1)), 0)
-                w_norm = torch.cat(
-                    (torch.ones(X.shape[0] * X.shape[1], 1, device=self.device), val.reshape(-1, 1).float()), 0
-                )
+                w_norm = torch.cat((imag_w_norm, val.reshape(-1, 1).float()), 0)
                 self.critic.norm.update(X_all, w_norm)
             else:
-                self.critic.norm.update(X)
+                self.critic.norm.update(X, imag_w_norm)
 
             V = self.critic(X)
             R = V[-1]
@@ -483,7 +504,7 @@ class DynaBPTTTrainer:
             targets = torch.stack(targets_list[::-1])
             Xf = X[:-1].reshape(-1, X.shape[-1])
             Yf = targets.reshape(-1)
-            Wf = torch.ones_like(Yf)
+            Wf = ok_f.unsqueeze(0).expand(self.HZ, -1).reshape(-1)
 
             if use_real:
                 V1 = self.critic(Xr1)
@@ -502,7 +523,7 @@ class DynaBPTTTrainer:
                 Xf = torch.cat((Xf, Xr.flatten(0, 1)), 0)
                 Yf = torch.cat((Yf, real_t_t.flatten()), 0)
                 Wf = torch.cat((Wf, val_f.flatten()), 0)
-        return gn, J.mean().detach(), Xf, Yf, Wf
+        return gn, J_mean.detach(), Xf, Yf, Wf
 
     def _critic_fit(
         self,
